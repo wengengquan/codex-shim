@@ -26,3 +26,9 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Temp scripts
+apply_patch_codex.py
+_patch.py
+_patch2.py
+_patch3.py

@@ -1,71 +1,23 @@
-# Changelog
-
-All notable changes to this project will be documented in this file.
-
-The format is loosely based on [Keep a Changelog](https://keepachangelog.com/),
-and this project does not yet follow semantic versioning (pre-1.0).
-
 ## Unreleased
 
 ### Added
 
-- `POST /v1/responses/compact` support. ChatGPT passthrough forwards to the
-  native ChatGPT compact endpoint; BYOK OpenAI/chat and Anthropic routes run a
-  non-streaming compact summarization request and return a Responses-shaped
-  compacted window for the next Codex turn.
-- BYOK fallback schemas for native Responses-only tools: `computer_use`,
-  `web_search`, `apply_patch`, and `local_shell` now translate into ordinary
-  function tools for chat-completions / Anthropic providers instead of being
-  dropped. Codex MCP function tools continue to pass through unchanged.
-- Streaming `response.completed` events now include upstream `usage` when chat
-  or Anthropic streams provide it, so Codex can track token counts and trigger
-  auto-compaction.
-- BYOK visual feedback passthrough for computer-use loops: Responses
-  `input_image`, `computer_call_output` screenshots, and visual
-  `function_call_output` payloads now reach OpenAI chat providers as
-  `image_url` parts and Anthropic providers as image blocks.
-- GitHub Actions CI (`.github/workflows/ci.yml`) running pytest and
-  `compileall` on Python 3.11 and 3.12.
-- `[project.optional-dependencies] dev` in `pyproject.toml` so
-  `pip install -e ".[dev]"` pulls `pytest` and `pytest-asyncio` in one step.
-- `CONTRIBUTING.md` documenting the dev loop, what kinds of PRs are useful,
-  and what to include in bug reports.
-- `.github/ISSUE_TEMPLATE/` with structured bug and feature request templates.
-- `CHANGELOG.md` (this file).
-- Web-based model picker at `GET /picker` (with `GET /api/models` and
-  `POST /api/switch`) so the active shim model can be swapped from a browser
-  without the CLI. Switching rewrites `model = "..."` and the
-  `[model_providers.codex_shim]` `name = "..."` in `~/.codex/config.toml` so
-  the Codex Desktop UI shows the selected model name (e.g. "Kimi K2.6")
-  instead of the generic "Codex Shim" label. Optional auto-restart of Codex
-  Desktop is cross-platform (`taskkill` + `Codex.exe` on Windows,
-  `osascript` + `open -a Codex` on macOS). All picker routes are behind the
-  existing `Host`-header allowlist, so a visited web page still cannot drive
-  them via DNS rebinding.
-- Best-effort dump of the last forwarded chat-completions request body to
-  `.codex-shim/last_request.json` to make strict-provider tokenization /
-  schema errors easier to triage. Upstream error bodies are now logged with
-  the model slug before being forwarded back.
+- WebSocket transport: `GET /v1/responses` now accepts WebSocket upgrades and
+  streams Responses-shaped events back over the socket, matching the protocol
+  Codex Desktop uses for its initial connection probe. A new
+  `WebSocketStreamAdapter` translates SSE chunks into WebSocket text frames.
+- zstd request decompression: the `POST /v1/responses` handler now detects
+  zstd-compressed request bodies (magic bytes `28 b5 2f fd`) and transparently
+  decompresses them before JSON parsing, fixing 400 errors when Codex Desktop
+  sends zstd-compressed payloads.
+- Unknown model fallback: `_route()` now falls back to the first configured
+  model in `models.json` instead of returning 404 when Codex Desktop sends
+  internal model names like `gpt-5.4`. A log line is printed on fallback.
+- `zstandard` added to `dependencies` in `pyproject.toml`.
 
 ### Changed
 
-- Reframed the project around a generic all-model Codex shim instead of any
-  single upstream app or model store.
-- Made `~/.codex-shim/models.json` the canonical default settings file.
-- Renamed the generated Codex provider to `codex_shim` / "Codex Shim".
-- Settings now prefer a generic top-level `models` array with snake_case keys,
-  while still accepting `customModels` and camelCase aliases for existing
-  exports.
-
-### Fixed
-
-- `codex-shim patch-app` now also patches the Codex Desktop sidebar's recent
-  thread loader so native `openai` chats remain visible while Desktop is routed
-  through the `codex_shim` provider. Tested on Codex Desktop 26.519.41501 /
-  `codex-cli 0.133.0-alpha.1` on macOS arm64.
-- `patch-app` now updates `ElectronAsarIntegrity` in `Info.plist` after
-  repacking `app.asar`, and `restore-app` restores or recomputes that metadata
-  before re-signing the app bundle.
+- Reframed the project for personal use. Authors and repository URLs updated.
 
 ## 2026-05-25 — Auth-gated ChatGPT passthrough + docs hardening
 

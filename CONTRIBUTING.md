@@ -33,6 +33,7 @@ CI runs the same commands on Python 3.11 and 3.12 via
 ## Code style
 
 - Match the surrounding file. No new dependencies without a reason.
+- The `zstandard` package is a runtime dependency for zstd decompression; keep it in `pyproject.toml` dependencies.
 - Keep `codex_shim/server.py` translation behavior covered by tests in
   `tests/test_server.py` or `tests/test_translate.py` — tool-call shape
   bugs are easy to miss by eyeballing streams.

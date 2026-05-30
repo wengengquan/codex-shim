@@ -1,5 +1,8 @@
 # codex-shim
 
+> **Fork**: This is a personal fork of [0xSero/codex-shim](https://github.com/0xSero/codex-shim), with WebSocket transport, zstd decompression, and unknown model fallback added. Original work licensed under MIT. See [LICENSE](LICENSE).
+
+
 Run **Codex Desktop** against any BYOK model you can describe in
 `~/.codex-shim/models.json`, plus an optional passthrough to your **ChatGPT
 subscription's Codex model** — without rebuilding Codex.
@@ -50,7 +53,8 @@ local:
 
 ## Requirements
 
-- Python 3.11+.
+- Python 3.12.4.
+- `zstandard` (installed automatically via `pip install`; needed for zstd-compressed requests from Codex Desktop).
 - Codex CLI/Desktop installed and authenticated.
 - One of:
   - `~/.codex-shim/models.json` with configured BYOK/upstream models;

@@ -9,8 +9,8 @@ description = "Local all-model BYOK shim for Codex Desktop and CLI."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
-authors = [{ name = "0xSero" }]
-keywords = ["codex", "byok", "openai", "anthropic", "responses-api", "model-routing"]
+authors = [{ name = "codex-shim contributors" }]
+keywords = ["codex", "byok", "openai", "anthropic", "responses-api", "model-routing", "websocket", "zstd", "mimo"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
@@ -22,6 +22,7 @@ classifiers = [
 ]
 dependencies = [
   "aiohttp>=3.9",
+  "zstandard",
 ]
 
 [project.optional-dependencies]
@@ -31,9 +32,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/0xSero/codex-shim"
-Repository = "https://github.com/0xSero/codex-shim"
-Issues = "https://github.com/0xSero/codex-shim/issues"
+Homepage = "https://github.com/wengengquan/codex-shim"
+Repository = "https://github.com/wengengquan/codex-shim"
+Issues = "https://github.com/wengengquan/codex-shim/issues"
 
 [project.scripts]
 codex-shim = "codex_shim.cli:_entrypoint"
