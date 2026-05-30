@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, web, WSMsgType
 
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
@@ -54,9 +54,8 @@ class ShimServer:
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat_completions)
         app.router.add_post("/v1/responses", self.responses)
+        app.router.add_get("/v1/responses", self.responses_ws)
         app.router.add_post("/v1/responses/compact", self.responses_compact)
-        app.router.add_get("/v1/responses", self.responses_get)
-        app.router.add_get("/v1/responses/compact", self.responses_compact_get)
         app.router.add_get("/picker", self.picker_page)
         app.router.add_get("/api/models", self.api_models)
         app.router.add_post("/api/switch", self.switch_model)
@@ -144,13 +143,22 @@ class ShimServer:
         raise web.HTTPBadGateway(text=f"Unsupported model provider: {route.provider}")
 
     async def responses(self, request: web.Request) -> web.StreamResponse:
-        body = await request.json()
+        raw = await request.read()
+        try:
+            body = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if len(raw) >= 4 and raw[0] == 0x28 and raw[1] == 0xb5 and raw[2] == 0x2f and raw[3] == 0xfd:
+                import zstandard
+                dctx = zstandard.ZstdDecompressor()
+                reader = dctx.stream_reader(raw)
+                decompressed = reader.read()
+                body = json.loads(decompressed)
+            else:
+                raise
         _log_incoming_request("/v1/responses", body)
         model = str(body.get("model") or "")
-        if model == CHATGPT_MODEL_SLUG or model.startswith("openai-gpt-5-5"):
+        if model == CHATGPT_MODEL_SLUG:
             return await self._chatgpt_passthrough(request, body)
-        if self._needs_image_gen(body) or self._needs_image_followup(body):
-            return await self._chatgpt_passthrough(request, body, response_model_override=model)
         route = self._route(body)
         if route.is_openai_chat:
             forwarded = responses_to_chat(body, route.model)
@@ -159,6 +167,181 @@ class ShimServer:
             forwarded = responses_to_anthropic(body, route.model, route.max_output_tokens)
             return await self._post_anthropic(request, route, forwarded, as_responses=True)
         raise web.HTTPBadGateway(text=f"Unsupported model provider: {route.provider}")
+
+    async def responses_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        try:
+            msg = await ws.receive()
+            if msg.type == WSMsgType.TEXT:
+                body = json.loads(msg.data)
+            elif msg.type == WSMsgType.BINARY:
+                body = json.loads(msg.data.decode("utf-8"))
+            else:
+                await ws.close()
+                return ws
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            print(f"[ws] failed to parse request body: {exc}", flush=True)
+            await ws.close()
+            return ws
+        _log_incoming_request("/v1/responses(ws)", body)
+        model = str(body.get("model") or "")
+        adapter = WebSocketStreamAdapter(ws)
+        try:
+            if model == CHATGPT_MODEL_SLUG:
+                await self._chatgpt_passthrough_ws(ws, body)
+            else:
+                route = self._route(body)
+                if route.is_openai_chat:
+                    forwarded = responses_to_chat(body, route.model)
+                    await self._stream_openai_chat_ws(adapter, route, forwarded)
+                elif route.is_anthropic:
+                    forwarded = responses_to_anthropic(body, route.model, route.max_output_tokens)
+                    await self._stream_anthropic_ws(adapter, route, forwarded)
+                else:
+                    await ws.send_str(json.dumps({"error": f"Unsupported model provider: {route.provider}"}))
+        except ClientDisconnected:
+            pass
+        except Exception as exc:
+            print(f"[ws] error: {exc}", flush=True)
+            try:
+                await ws.send_str(json.dumps({"error": str(exc)}))
+            except Exception:
+                pass
+        finally:
+            if not ws.closed:
+                await ws.close()
+        return ws
+
+    async def _chatgpt_passthrough_ws(
+        self, ws: web.WebSocketResponse, body: dict[str, Any], response_model_override: str | None = None
+    ) -> None:
+        print(f"[ws-passthrough] starting, model={body.get('model')}, stream={body.get('stream')}, input_len={len(body.get('input') or [])}", flush=True)
+        auth_path = DEFAULT_CODEX_AUTH.expanduser()
+        try:
+            auth = json.loads(auth_path.read_text())
+        except FileNotFoundError:
+            print(f"[ws-passthrough] auth.json not found", flush=True)
+            await ws.send_str(json.dumps({"error": "~/.codex/auth.json not found"}))
+            return
+        tokens = auth.get("tokens") or {}
+        access_token = tokens.get("access_token")
+        account_id = tokens.get("account_id") or ""
+        if not access_token:
+            print(f"[ws-passthrough] no access_token", flush=True)
+            await ws.send_str(json.dumps({"error": "auth.json has no access_token"}))
+            return
+        forwarded = _sanitize_chatgpt_passthrough_body(body)
+        forwarded["model"] = CHATGPT_MODEL_SLUG
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if forwarded.get("stream") else "application/json",
+            "OpenAI-Beta": "responses=2026-02-06",
+            "originator": "codex_cli_rs",
+            "chatgpt-account-id": account_id,
+        }
+        url = "https://chatgpt.com/backend-api/codex/responses"
+        print(f"[ws-passthrough] sending to {url}", flush=True)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=forwarded, headers=headers)
+            print(f"[ws-passthrough] upstream status: {upstream.status}", flush=True)
+            if upstream.status >= 400:
+                text = await upstream.text()
+                print(f"[ws-passthrough] upstream error: {text[:200]}", flush=True)
+                try:
+                    await ws.send_str(text)
+                except Exception:
+                    pass
+                return
+            if not forwarded.get("stream"):
+                payload = await upstream.json(content_type=None)
+                _rewrite_response_model(payload, response_model_override)
+                await ws.send_str(json.dumps(payload))
+                return
+            try:
+                if response_model_override:
+                    async for line in _sse_lines(upstream):
+                        if line == "[DONE]":
+                            await ws.send_str("data: [DONE]\n\n")
+                            break
+                        try:
+                            payload = json.loads(line)
+                        except json.JSONDecodeError:
+                            await ws.send_str(f"data: {line}\n\n")
+                            continue
+                        _rewrite_response_model(payload, response_model_override)
+                        await ws.send_str(f"data: {json.dumps(payload, separators=(',', ':'))}\n\n")
+                else:
+                    async for chunk in upstream.content.iter_chunked(4096):
+                        await ws.send_bytes(chunk)
+            except ClientDisconnected:
+                pass
+            finally:
+                upstream.release()
+
+    async def _stream_openai_chat_ws(
+        self, adapter: WebSocketStreamAdapter, route: ShimModel, body: dict[str, Any]
+    ) -> None:
+        url = _join_url(route.base_url, "/chat/completions")
+        headers = _openai_headers(route)
+        _dump_debug_request(route.slug, url, body)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=body, headers=headers)
+            if upstream.status >= 400:
+                text = await upstream.text()
+                try:
+                    await adapter.write(text.encode())
+                except Exception:
+                    pass
+                return
+            state = ResponsesStreamState(route.slug)
+            try:
+                await state.start(adapter)
+                async for line in _sse_lines(upstream):
+                    if line == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    await state.write_chat_delta(adapter, event)
+                await state.finish(adapter)
+            except ClientDisconnected:
+                pass
+            finally:
+                upstream.release()
+
+    async def _stream_anthropic_ws(
+        self, adapter: WebSocketStreamAdapter, route: ShimModel, body: dict[str, Any]
+    ) -> None:
+        url = _join_url(route.base_url, "/messages")
+        headers = _anthropic_headers(route)
+        async with ClientSession(timeout=self.timeout) as session:
+            upstream = await session.post(url, json=body, headers=headers)
+            if upstream.status >= 400:
+                text = await upstream.text()
+                try:
+                    await adapter.write(text.encode())
+                except Exception:
+                    pass
+                return
+            state = ResponsesStreamState(route.slug)
+            try:
+                await state.start(adapter)
+                async for line in _sse_lines(upstream):
+                    if line == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    await state.write_anthropic_delta(adapter, event)
+                await state.finish(adapter)
+            except ClientDisconnected:
+                pass
+            finally:
+                upstream.release()
 
     async def responses_compact(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
@@ -180,11 +363,6 @@ class ShimServer:
             return await _as_compact_response(response, route.slug)
         raise web.HTTPBadGateway(text=f"Unsupported model provider: {route.provider}")
 
-    async def responses_get(self, _request: web.Request) -> web.Response:
-        return web.json_response({"object": "responses", "status": "ok"})
-
-    async def responses_compact_get(self, _request: web.Request) -> web.Response:
-        return web.json_response({"object": "responses_compact", "status": "ok"})
     def _needs_image_gen(self, body: dict[str, Any]) -> bool:
         tools = body.get("tools") or []
         image_tool_names: set[str] = set()
@@ -445,6 +623,10 @@ class ShimServer:
         requested = str(body.get("model") or "")
         route = self.settings.by_slug_or_model(requested)
         if route is None:
+            models = self.settings.load()
+            if models:
+                print(f"[route] unknown model '{requested}', falling back to '{models[0].slug}'", flush=True)
+                return models[0]
             raise web.HTTPNotFound(text=f"Unknown model slug/model: {requested}")
         return route
 
@@ -1186,6 +1368,52 @@ async def _write_sse(response: web.StreamResponse, payload: dict[str, Any]) -> N
 
 class ClientDisconnected(Exception):
     """Raised when the downstream Codex client closes the SSE connection."""
+
+
+class WebSocketStreamAdapter:
+    """Adapter that wraps a WebSocket response to mimic web.StreamResponse for SSE streaming."""
+
+    def __init__(self, ws: web.WebSocketResponse):
+        self._ws = ws
+        self._eof = False
+
+    async def prepare(self, _request: web.Request) -> None:
+        pass
+
+    async def write(self, data: bytes) -> None:
+        if self._eof:
+            return
+        try:
+            text = data.decode("utf-8", errors="replace")
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("data: "):
+                    await self._ws.send_str(line[6:])
+                elif line == "data: [DONE]":
+                    await self._ws.send_str("[DONE]")
+                else:
+                    await self._ws.send_str(line)
+        except (ConnectionResetError, ConnectionError):
+            raise ClientDisconnected()
+        except Exception as exc:
+            if exc.__class__.__name__ in {
+                "ClientConnectionResetError",
+                "ClientConnectionError",
+                "ClientPayloadError",
+            }:
+                raise ClientDisconnected() from exc
+            raise
+
+    async def write_eof(self) -> None:
+        if self._eof:
+            return
+        self._eof = True
+        try:
+            await self._ws.close()
+        except Exception:
+            pass
 
 
 def _log_incoming_request(endpoint: str, body: dict[str, Any]) -> None:
