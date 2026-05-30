@@ -55,6 +55,8 @@ class ShimServer:
         app.router.add_post("/v1/chat/completions", self.chat_completions)
         app.router.add_post("/v1/responses", self.responses)
         app.router.add_post("/v1/responses/compact", self.responses_compact)
+        app.router.add_get("/v1/responses", self.responses_get)
+        app.router.add_get("/v1/responses/compact", self.responses_compact_get)
         app.router.add_get("/picker", self.picker_page)
         app.router.add_get("/api/models", self.api_models)
         app.router.add_post("/api/switch", self.switch_model)
@@ -178,6 +180,11 @@ class ShimServer:
             return await _as_compact_response(response, route.slug)
         raise web.HTTPBadGateway(text=f"Unsupported model provider: {route.provider}")
 
+    async def responses_get(self, _request: web.Request) -> web.Response:
+        return web.json_response({"object": "responses", "status": "ok"})
+
+    async def responses_compact_get(self, _request: web.Request) -> web.Response:
+        return web.json_response({"object": "responses_compact", "status": "ok"})
     def _needs_image_gen(self, body: dict[str, Any]) -> bool:
         tools = body.get("tools") or []
         image_tool_names: set[str] = set()

@@ -107,6 +107,8 @@ class ModelSettings:
                 for k, v in (_field(row, "extra_headers", "extraHeaders", default={}) or {}).items()
                 if v is not None
             }
+            raw_api_key = str(_field(row, "api_key", "apiKey", default=""))
+            resolved_api_key = _resolve_env_var(raw_api_key)
             models.append(
                 ShimModel(
                     slug=slug,
@@ -114,7 +116,7 @@ class ModelSettings:
                     display_name=display_name,
                     provider=provider,
                     base_url=base_url,
-                    api_key=str(_field(row, "api_key", "apiKey", default="")),
+                    api_key=resolved_api_key,
                     index=index,
                     max_context_limit=_int_or_none(_field(row, "max_context_limit", "maxContextLimit")),
                     max_output_tokens=_int_or_none(_field(row, "max_output_tokens", "maxOutputTokens")),
@@ -200,6 +202,64 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _resolve_env_var(value: str) -> str:
+    """Resolve environment variable references in a string value.
+    
+    Supports:
+      - `${ENV_VAR}` or `${ENV_VAR:-default}` (bash-style)
+      - `$ENV_VAR` (simple, no default)
+      - Bare value returned as-is if no reference found
+    
+    On Windows, falls back to reading the User environment from the registry
+    if the variable isn't in the current process environment.
+    """
+    if not value or not isinstance(value, str):
+        return value or ""
+    
+    # Match ${VAR} or ${VAR:-default}
+    m = re.match(r'^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}$', value)
+    if m:
+        var_name = m.group(1)
+        default_val = m.group(2)
+        result = _get_env_var(var_name)
+        if result is None:
+            return default_val if default_val is not None else ""
+        return result
+    
+    # Match $VAR (simple, no default)
+    m = re.match(r'^\$([A-Za-z_][A-Za-z0-9_]*)$', value)
+    if m:
+        var_name = m.group(1)
+        result = _get_env_var(var_name) or ""
+        return result
+    
+    return value
+
+
+def _get_env_var(name: str) -> str | None:
+    """Get an environment variable, falling back to Windows User registry."""
+    val = os.environ.get(name)
+    if val:
+        return val
+    # Windows: try the User environment in the registry
+    if os.name == "nt" and name:
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Environment",
+                0,
+                winreg.KEY_READ,
+            )
+            val, _ = winreg.QueryValueEx(key, name)
+            winreg.CloseKey(key)
+            if isinstance(val, str) and val:
+                return val
+        except (OSError, FileNotFoundError, TypeError):
+            pass
+    return None
 
 
 def default_model_slug(models: list[ShimModel], include_chatgpt: bool | None = None) -> str:
